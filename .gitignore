@@ -1,0 +1,11 @@
+# build output and packages
+build/
+dist/
+setup/Output/
+# test leftovers
+*.exe
+*.obj
+*.so
+*.dll
+*.lib
+*.exp
