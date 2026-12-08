@@ -17,7 +17,7 @@
 # the addon (a machine that still has the 1MB expansion or an M4 Board gets that wrapper class back).
 set -euo pipefail
 
-VERSION=1.0.0
+VERSION=1.1.0
 REL=rvm/machine/amstradcpc
 ADDON_REL=$REL/devices/misc
 

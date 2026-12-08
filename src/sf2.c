@@ -16,11 +16,20 @@
  *                         110BBBBB  buttons: bit 0 left, 1 right, 2 middle, 3 forward, 4 back
  *                         111WWWWW  wheel offset (signed)
  *                         00000000  no more data
- * Not emulated: the board's 512K RAM (use the 1MB RAM expansion addon) and 512K flash ROM.
+ *   RAM      &7Fxx        512K, selected the dk'tronics way: OUT &7Fxx,&C0+8*b+c. On a 464/664,
+ *                         configuration 3 does not move &C000 to &4000, as on the real board.
+ *   ROM      512K of battery-backed RAM that the CPC sees as upper ROMs 0-31 (OUT &DFxx,n; only
+ *                         the low 5 bits of n count). Switches hide ROMs 0-7 one by one, and
+ *                         jumper J2 hides ROMs 8-31.
+ *            &FD17        IN: the selected ROM also shows at &4000-&7FFF, to read and write,
+ *                         whatever the switches say. OUT: ends that.
+ *            &FD11        OUT: hides all the board's ROMs. IN: shows them again.
+ *                         A blank slot (all one byte) does not hide another ROM of that number;
+ *                         the real board has no such rule.
  *
  * RVM devices chain the emulator's C hooks: each device saves the previous handler and installs
- * its own. This library hooks z80->in and z80->outF (I/O) and machine->reset; ports that are not
- * the SYMBiFACE II's go on to the previous handler.
+ * its own. This library hooks z80->in and z80->outF (I/O), machine->reset and machine->mapper
+ * (memory); ports that are not the SYMBiFACE II's go on to the previous handler.
  */
 #ifdef _WIN32
 #define _CRT_SECURE_NO_WARNINGS
@@ -49,12 +58,14 @@ typedef int64_t i64;
 
 typedef u8 (*z80in)(void *z, u16 port);
 typedef void (*z80out)(void *z, u16 port, u8 v);
+typedef void (*mAction)(void *m);
 typedef void (*mReset)(void *m, u32 hard);
 
 /* Struct offsets, passed in from Lua (ffi.offsetof on RVM's own struct definitions) */
 typedef struct {
-  int z80;          /* machine struct */
-  int reset;        /* rvmMachine (start of the machine struct) */
+  int z80, bankW, ram, bank, ramD, bankD, gate, romSel; /* machine struct */
+  int pal;          /* CPC 6128 RAM configuration, -1 = none */
+  int reset, mapper; /* rvmMachine (start of the machine struct) */
   int inF, outF, tag; /* z80 struct */
 } sf2Offsets;
 
@@ -575,7 +586,21 @@ static u8 mouse_read(mouse *m) {
 }
 
 /* ------------------------------------------------------------------ the board */
+#define PAGE 0x4000
+#define MEMSIZE (32 * PAGE) /* 512K: the RAM and the ROM */
+
 typedef struct {
+  u8 *ram, *rom;      /* 512K each */
+  u8 *ramD, *romD;    /* debugger shadows, one byte per byte, as RVM's ramD */
+  int ramOn;
+  u8 cfg;             /* last RAM configuration byte (&C0..&FF) */
+  u8 lastPal;         /* the 6128's own configuration when we last mapped */
+  u32 visible;        /* ROM slots the switches and J2 show */
+  u32 reserved;       /* ROM slots left to another device (the M4 Board) */
+  u32 used;           /* ROM slots that are not blank */
+  int romsOff;        /* OUT &FD11 */
+  int window;         /* IN &FD17: the selected ROM is at &4000 */
+  mAction topMapper;  /* what the window's mapper hook replaced */
   ide ide;
   rtc rtc;
   mouse mouse;
@@ -585,6 +610,7 @@ typedef struct {
   z80in prevIn;
   z80out prevOut;
   mReset prevReset;
+  mAction prevMapper;
 } sf2;
 
 #define MAX_INST 16
@@ -597,6 +623,107 @@ static sf2 *lookup(void *machine) {
   return NULL;
 }
 
+/* --- memory: the RAM expansion and the ROMs */
+static int blank(const u8 *p) { return !memcmp(p, p + 1, PAGE - 1); }
+
+static void scan_roms(sf2 *c) {
+  c->used = 0;
+  for (int i = 0; i < 32; i++)
+    if (!blank(c->rom + i * PAGE)) c->used |= 1u << i;
+}
+
+static void map_ram(sf2 *c, void *m) {
+  u8 **ram = FIELD(u8 **, m, c->o.ram), **ramD = FIELD(u8 **, m, c->o.ramD);
+  u8 **bankW = FIELD(u8 **, m, c->o.bankW), **bankR = FIELD(u8 **, m, c->o.bank);
+  u8 **bankD = FIELD(u8 **, m, c->o.bankD);
+  int is6128 = c->o.pal >= 0;
+  if (is6128) {
+    /* a snapshot load (or anything else) changed the 6128's own configuration: follow it */
+    u8 pal = FIELD(u8, m, c->o.pal) & 7;
+    if (pal != c->lastPal) {
+      c->lastPal = pal;
+      c->cfg = (u8)((c->cfg & ~7) | pal);
+    }
+  }
+  static const u8 layout[8][4] = { /* 0..3 = the CPC's 64K, 4..7 = the selected bank */
+    {0, 1, 2, 3}, {0, 1, 2, 7}, {4, 5, 6, 7}, {0, 3, 2, 7},
+    {0, 4, 2, 3}, {0, 5, 2, 3}, {0, 6, 2, 3}, {0, 7, 2, 3}};
+  int cfg = c->cfg & 7, bank = (c->cfg >> 3) & 7;
+  u8 gate = FIELD(u8, m, c->o.gate);
+  for (int s = 0; s < 4; s++) {
+    int k = layout[cfg][s];
+    if (cfg == 3 && s == 1 && !is6128) k = 1; /* the 6128's own PAL moves &C000, not the board */
+    u32 at = (u32)(bank * 4 + k - 4) * PAGE;
+    u8 *p = k < 4 ? ram[k] : c->ram + at, *pd = k < 4 ? ramD[k] : c->ramD + at;
+    bankW[s] = p;
+    /* reads: the ROMs cover &0000 and &C000 while the gate array has them on */
+    if ((s == 0 && !(gate & 4)) || (s == 3 && !(gate & 8))) continue;
+    bankR[s] = p;
+    bankD[s] = pd;
+  }
+}
+
+static void map_window(sf2 *c, void *m) {
+  u32 at = (u32)(FIELD(u8, m, c->o.romSel) & 31) * PAGE;
+  FIELD(u8 **, m, c->o.bankW)[1] = FIELD(u8 **, m, c->o.bank)[1] = c->rom + at;
+  FIELD(u8 **, m, c->o.bankD)[1] = c->romD + at;
+}
+
+static void map(sf2 *c, void *m) {
+  if (c->ramOn) map_ram(c, m);
+  u32 n = FIELD(u8, m, c->o.romSel) & 31;
+  if (!c->romsOff && !(FIELD(u8, m, c->o.gate) & 8) && ((c->visible & c->used & ~c->reserved) >> n & 1)) {
+    FIELD(u8 **, m, c->o.bank)[3] = c->rom + n * PAGE;
+    FIELD(u8 **, m, c->o.bankD)[3] = c->romD + n * PAGE;
+  }
+  if (c->window) map_window(c, m);
+}
+
+static void sf2Mapper(void *m) {
+  sf2 *c = lookup(m);
+  if (!c) return;
+  if (c->prevMapper) c->prevMapper(m);
+  map(c, m);
+}
+
+/* While the ROM window is open this is the outermost mapper hook, so that a RAM expansion that
+   hooked after this board does not map its RAM over the window */
+static void sf2Top(void *m) {
+  sf2 *c = lookup(m);
+  if (!c) return;
+  if (c->topMapper) c->topMapper(m);
+  if (c->window) map_window(c, m);
+}
+
+/* Map memory again through the whole chain */
+static void remap(sf2 *c) {
+  if (!c->machine) return;
+  mAction mp = FIELD(mAction, c->machine, c->o.mapper);
+  if (mp) mp(c->machine); else map(c, c->machine);
+}
+
+static void set_window(sf2 *c, int on) {
+  void *m = c->machine;
+  if (!m || c->window == on) return;
+  c->window = on;
+  if (on) {
+    c->topMapper = FIELD(mAction, m, c->o.mapper);
+    FIELD(mAction, m, c->o.mapper) = sf2Top;
+  } else {
+    if (FIELD(mAction, m, c->o.mapper) == sf2Top) FIELD(mAction, m, c->o.mapper) = c->topMapper;
+    /* a CPC 464's mapper may leave &4000 alone */
+    FIELD(u8 **, m, c->o.bankW)[1] = FIELD(u8 **, m, c->o.bank)[1] = FIELD(u8 **, m, c->o.ram)[1];
+    FIELD(u8 **, m, c->o.bankD)[1] = FIELD(u8 **, m, c->o.ramD)[1];
+    scan_roms(c); /* the CPC may have written ROMs */
+  }
+  remap(c);
+}
+
+static void set_roms_off(sf2 *c, int off) {
+  c->romsOff = off;
+  remap(c);
+}
+
 /* The board decodes &FD00-&FD1F (A8-A15 = &FD, A5-A7 = 0) */
 static int mine(u16 port) { return (port & 0xFFE0) == 0xFD00; }
 
@@ -604,6 +731,8 @@ static int board_in(sf2 *c, u8 r, u8 *v) {
   if (r <= 0x0F) { *v = ide_in(&c->ide, r); return 1; }
   if (r == 0x10) { *v = mouse_read(&c->mouse); return 1; }
   if (r == 0x14) { *v = rtc_read(&c->rtc, c->rtcAddr); return 1; }
+  if (r == 0x11) { set_roms_off(c, 0); *v = 0xFF; return 1; }
+  if (r == 0x17) { set_window(c, 1); *v = 0xFF; return 1; }
   return 0;
 }
 
@@ -611,6 +740,8 @@ static int board_out(sf2 *c, u8 r, u8 v) {
   if (r <= 0x0F) { ide_out(&c->ide, r, v); return 1; }
   if (r == 0x14) { rtc_write(&c->rtc, c->rtcAddr, v); return 1; }
   if (r == 0x15) { c->rtcAddr = v; return 1; }
+  if (r == 0x11) { set_roms_off(c, 1); return 1; }
+  if (r == 0x17) { set_window(c, 0); return 1; }
   return 0;
 }
 
@@ -626,8 +757,12 @@ static u8 sf2In(void *z, u16 port) {
 static void sf2Out(void *z, u16 port, u8 v) {
   void *m = FIELD(void *, z, g_tagOff);
   sf2 *c = lookup(m);
-  if (c && mine(port) && board_out(c, (u8)port, v)) return;
-  if (c && c->prevOut) c->prevOut(z, port, v);
+  if (!c) return;
+  if (mine(port) && board_out(c, (u8)port, v)) return;
+  int ram = c->ramOn && !(port & 0x8000) && (v & 0xC0) == 0xC0;
+  if (ram) c->cfg = v;
+  if (c->prevOut) c->prevOut(z, port, v);
+  if (ram) remap(c); /* a 464/664 ignores RAM configuration writes: map for it */
 }
 
 static void sf2Reset(void *m, u32 hard) {
@@ -639,13 +774,30 @@ static void sf2Reset(void *m, u32 hard) {
   c->mouse.phase = 0;
   c->mouse.ax = c->mouse.ay = 0;
   c->mouse.wheel = 0;
+  c->cfg = 0xC0;
+  c->lastPal = 0;
+  c->romsOff = 0;
+  set_window(c, 0);
+  if (hard) memset(c->ram, 0, MEMSIZE); /* the ROMs have a battery */
   if (c->prevReset) c->prevReset(m, hard);
+  map(c, m);
 }
 
 /* ------------------------------------------------------------------ exports */
 EXPORT void *sf2Create(void) {
   sf2 *c = (sf2 *)calloc(1, sizeof(sf2));
   if (!c) return NULL;
+  c->ram = (u8 *)calloc(1, MEMSIZE);
+  c->ramD = (u8 *)calloc(1, MEMSIZE);
+  c->rom = (u8 *)malloc(MEMSIZE);
+  c->romD = (u8 *)calloc(1, MEMSIZE);
+  if (!c->ram || !c->ramD || !c->rom || !c->romD) {
+    free(c->ram); free(c->ramD); free(c->rom); free(c->romD); free(c);
+    return NULL;
+  }
+  memset(c->rom, 0xFF, MEMSIZE);
+  c->visible = ~0u & ~(1u | 1u << 7); /* not over BASIC and AMSDOS */
+  c->cfg = 0xC0;
   c->rtc.reg[10] = 0x26; /* oscillator on, 1024 Hz */
   c->rtc.reg[11] = 0x02; /* 24 hours, BCD */
   c->mouse.on = 1;
@@ -673,6 +825,9 @@ EXPORT int sf2Attach(void *ctx, void *machine, const sf2Offsets *o) {
   g_tagOff = o->tag;
   c->machine = machine;
   c->z80 = z;
+  c->window = 0;
+  c->topMapper = NULL;
+  c->lastPal = o->pal >= 0 ? (FIELD(u8, machine, o->pal) & 7) : 0;
   g_inst[i].machine = machine;
   g_inst[i].ctx = c;
   c->prevIn = FIELD(z80in, z, o->inF);
@@ -681,6 +836,9 @@ EXPORT int sf2Attach(void *ctx, void *machine, const sf2Offsets *o) {
   FIELD(z80out, z, o->outF) = sf2Out;
   c->prevReset = FIELD(mReset, machine, o->reset);
   FIELD(mReset, machine, o->reset) = sf2Reset;
+  c->prevMapper = FIELD(mAction, machine, o->mapper);
+  FIELD(mAction, machine, o->mapper) = sf2Mapper;
+  map(c, machine);
   return 1;
 }
 
@@ -800,6 +958,113 @@ EXPORT int sf2CreateImage(const char *path, int sizeMB, char *err, int errLen) {
   ok = fclose(f) == 0 && ok;
   if (!ok && err) snprintf(err, (size_t)errLen, "cannot write %s", path);
   return ok;
+}
+
+/* --- RAM */
+EXPORT u8 *sf2Ram(void *ctx) { return ctx ? ((sf2 *)ctx)->ram : NULL; }
+
+EXPORT void sf2SetRam(void *ctx, int on) {
+  sf2 *c = (sf2 *)ctx;
+  on = on != 0;
+  if (!c || c->ramOn == on) return;
+  c->cfg = 0xC0;
+  if (c->machine) {
+    if (on && c->o.pal >= 0) {
+      c->lastPal = FIELD(u8, c->machine, c->o.pal) & 7;
+      c->cfg |= c->lastPal;
+    } else if (c->o.pal < 0) {
+      map_ram(c, c->machine); /* back to the CPC's own 64K: a 464's mapper may not do it */
+    }
+  }
+  c->ramOn = on;
+  remap(c);
+}
+
+/* What the CPC set: RAM configuration | ROMs off << 8 | ROM window << 9 (for session states) */
+EXPORT u32 sf2GetState(void *ctx) {
+  sf2 *c = (sf2 *)ctx;
+  return c ? (u32)c->cfg | (u32)c->romsOff << 8 | (u32)c->window << 9 : 0;
+}
+
+EXPORT void sf2SetState(void *ctx, u32 v) {
+  sf2 *c = (sf2 *)ctx;
+  if (!c) return;
+  c->romsOff = v >> 8 & 1;
+  if (c->ramOn) {
+    c->cfg = (u8)(v | 0xC0);
+    if (c->machine && c->o.pal >= 0) {
+      /* keep the 6128's own configuration in step, so map_ram does not take it back */
+      FIELD(u8, c->machine, c->o.pal) = (u8)((FIELD(u8, c->machine, c->o.pal) & ~7) | (c->cfg & 7));
+      c->lastPal = c->cfg & 7;
+    }
+  }
+  set_window(c, v >> 9 & 1);
+  remap(c);
+}
+
+/* --- ROMs */
+EXPORT u8 *sf2Rom(void *ctx) { return ctx ? ((sf2 *)ctx)->rom : NULL; }
+
+/* The ROM contents changed from outside */
+EXPORT void sf2RomChanged(void *ctx) {
+  sf2 *c = (sf2 *)ctx;
+  if (!c) return;
+  scan_roms(c);
+  remap(c);
+}
+
+EXPORT u32 sf2RomUsed(void *ctx) {
+  sf2 *c = (sf2 *)ctx;
+  if (!c) return 0;
+  scan_roms(c);
+  return c->used;
+}
+
+EXPORT void sf2RomSlots(void *ctx, u32 visible, u32 reserved) {
+  sf2 *c = (sf2 *)ctx;
+  if (!c) return;
+  c->visible = visible;
+  c->reserved = reserved;
+  remap(c);
+}
+
+EXPORT void sf2ClearRom(void *ctx, int slot) {
+  sf2 *c = (sf2 *)ctx;
+  if (!c || slot < 0 || slot > 31) return;
+  memset(c->rom + slot * PAGE, 0xFF, PAGE);
+  sf2RomChanged(c);
+}
+
+/* Load a ROM file (with or without an AMSDOS header) into a slot; a file over 16K goes on into the
+   next slots. Returns the number of slots, 0 on error. */
+EXPORT int sf2LoadRom(void *ctx, int slot, const char *path, char *err, int errLen) {
+  sf2 *c = (sf2 *)ctx;
+  if (!c || slot < 0 || slot > 31) return 0;
+  FILE *f = open_utf8(path, "rb");
+  if (!f) { if (err) snprintf(err, (size_t)errLen, "cannot open %s", path); return 0; }
+  i64 size = size64(f), skip = 0;
+  u8 h[128];
+  if (size > 128 && !seek64(f, 0) && fread(h, 1, 128, f) == 128) {
+    u32 sum = 0;
+    for (int i = 0; i < 67; i++) sum += h[i];
+    if (sum && sum == (u32)(h[67] | h[68] << 8)) skip = 128;
+  }
+  size -= skip;
+  int n = (int)((size + PAGE - 1) / PAGE);
+  const char *bad = size <= 0 ? "is empty" : size > (i64)(32 - slot) * PAGE ? "does not fit in the ROM slots" : NULL;
+  u8 *buf = bad ? NULL : (u8 *)malloc((size_t)n * PAGE);
+  if (buf) {
+    memset(buf, 0xFF, (size_t)n * PAGE);
+    if (seek64(f, (u64)skip) || fread(buf, 1, (size_t)size, f) != (size_t)size) bad = "cannot be read";
+    else memcpy(c->rom + slot * PAGE, buf, (size_t)n * PAGE);
+    free(buf);
+  } else if (!bad) {
+    bad = "cannot be read";
+  }
+  fclose(f);
+  if (bad) { if (err) snprintf(err, (size_t)errLen, "%s %s", path, bad); return 0; }
+  sf2RomChanged(c);
+  return n;
 }
 
 /* --- RTC */

@@ -5,7 +5,7 @@
 ; a running RVM, shortcuts, the folders in RVM's own settings, common folders, then local drives.
 
 #define AppName "SYMBiFACE II for Retro Virtual Machine"
-#define AppVer "1.0.0"
+#define AppVer "1.1.0"
 #define Mem "lua\rvm\machine\amstradcpc\devices\misc"
 
 [Setup]

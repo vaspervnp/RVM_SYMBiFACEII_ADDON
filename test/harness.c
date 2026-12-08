@@ -1,8 +1,8 @@
 /*
  * harness.c - loads sf2.dll / sf2.so into a fake RVM machine and checks the SYMBiFACE II:
  * the I/O and reset hook chains, the IDE drive (IDENTIFY, LBA and CHS reads and writes,
- * multi-sector transfers, errors, reset, master/slave), a new FAT16 image, the RTC and the
- * PS/2 mouse.
+ * multi-sector transfers, errors, reset, master/slave), a new FAT16 image, the RTC, the PS/2
+ * mouse, the 512K RAM and the 512K ROM.
  *   harness <path to sf2.dll or sf2.so> [<scratch folder>]
  */
 #ifdef _WIN32
@@ -14,6 +14,7 @@
 #define LOADLIB(p) dlopen(p, RTLD_NOW)
 #define GETSYM(h, n) dlsym(h, n)
 #endif
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,14 +25,20 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 
-typedef struct { int z80, reset, inF, outF, tag; } sf2Offsets;
+typedef struct { int z80, bankW, ram, bank, ramD, bankD, gate, romSel, pal, reset, mapper, inF, outF, tag; } sf2Offsets;
 typedef u8 (*z80in)(void *z, u16 port);
 typedef void (*z80out)(void *z, u16 port, u8 v);
 typedef void (*mReset)(void *m, u32 hard);
 
 /* Fake RVM structs: only the fields the library touches, at RVM 2.x's offsets */
 typedef struct { u8 pad[0x60]; z80in in; z80out outF; u8 pad2[0xA8 - 0x70]; void *tag; } fakeZ80;
-typedef struct { u8 pad[0x10]; mReset reset; u8 pad2[0x98 - 0x18]; fakeZ80 *z80; } fakeMachine;
+typedef void (*mAction)(void *m);
+typedef struct {
+  u8 pad[0x10]; mReset reset; u8 pad2[0x98 - 0x18]; fakeZ80 *z80;
+  mAction mapper;
+  u8 **bankW, **ram, **bank, **ramD, **bankD;
+  u8 gate, romSel, pal;
+} fakeMachine;
 
 static void *(*Create)(void);
 static int (*Attach)(void *, void *, const sf2Offsets *);
@@ -43,6 +50,14 @@ static void (*MouseMove)(void *, double, double);
 static void (*MouseButton)(void *, int, int);
 static void (*MouseWheel)(void *, int);
 static void (*MouseEnable)(void *, int);
+static void (*SetRam)(void *, int);
+static u8 *(*Rom)(void *);
+static u32 (*RomUsed)(void *);
+static void (*RomSlots)(void *, u32, u32);
+static void (*ClearRom)(void *, int);
+static int (*LoadRom)(void *, int, const char *, char *, int);
+static u32 (*GetState)(void *);
+static void (*SetState)(void *, u32);
 
 static int fails = 0, checks = 0;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -56,6 +71,37 @@ static void prevReset(void *m, u32 h) { (void)m; (void)h; prevResets++; }
 
 static fakeZ80 z;
 static fakeMachine m;
+/* RVM's memory: 128K, the OS ROM and BASIC */
+static u8 mem[8][0x4000], memD[8][0x4000], osRom[0x4000], basic[0x4000];
+static u8 *bW[4], *bR[4], *bD[4], *rams[8], *ramDs[8];
+static int is6128;
+static void stockMapper(void *vm) {
+  fakeMachine *k = (fakeMachine *)vm;
+  static const u8 lay[8][4] = {{0,1,2,3},{0,1,2,7},{4,5,6,7},{0,3,2,7},{0,4,2,3},{0,5,2,3},{0,6,2,3},{0,7,2,3}};
+  for (int s = 0; s < 4; s++) {
+    if (!is6128 && s == 1) continue; /* a 464 never moves &4000 */
+    int n = is6128 ? lay[k->pal & 7][s] : s;
+    bW[s] = bR[s] = mem[n];
+    bD[s] = memD[n];
+  }
+  if (!(k->gate & 4)) bR[0] = osRom;
+  if (!(k->gate & 8)) bR[3] = basic;
+}
+static void prevOut2(void *vz, u16 p, u8 v) {
+  fakeMachine *k = (fakeMachine *)((fakeZ80 *)vz)->tag;
+  if (!(p & 0x2000)) { k->romSel = v; k->mapper(k); }
+  if (!(p & 0x8000) && (p & 0x4000)) {
+    if ((v & 0xC0) == 0x80) { k->gate = v; k->mapper(k); }
+    if ((v & 0xC0) == 0xC0 && is6128) { k->pal = v; k->mapper(k); }
+  }
+}
+/* another RAM expansion that hooks on top of the board and owns &4000 */
+static mAction topPrev;
+static u8 other[0x4000];
+static void otherMapper(void *vm) { topPrev(vm); bW[1] = bR[1] = other; }
+static u8 pk(u16 a) { return bR[a >> 14][a & 0x3FFF]; }
+static void po(u16 a, u8 v) { bW[a >> 14][a & 0x3FFF] = v; }
+
 static u8 in(u16 p) { return z.in(&z, p); }
 static void out(u16 p, u8 v) { z.outF(&z, p, v); }
 
@@ -87,6 +133,15 @@ int main(int argc, char **argv) {
   *(void **)&MouseButton = GETSYM(lib, "sf2MouseButton");
   *(void **)&MouseWheel = GETSYM(lib, "sf2MouseWheel");
   *(void **)&MouseEnable = GETSYM(lib, "sf2MouseEnable");
+  *(void **)&SetRam = GETSYM(lib, "sf2SetRam");
+  *(void **)&Rom = GETSYM(lib, "sf2Rom");
+  *(void **)&RomUsed = GETSYM(lib, "sf2RomUsed");
+  *(void **)&RomSlots = GETSYM(lib, "sf2RomSlots");
+  *(void **)&ClearRom = GETSYM(lib, "sf2ClearRom");
+  *(void **)&LoadRom = GETSYM(lib, "sf2LoadRom");
+  *(void **)&GetState = GETSYM(lib, "sf2GetState");
+  *(void **)&SetState = GETSYM(lib, "sf2SetState");
+  if (!SetRam || !Rom || !RomUsed || !RomSlots || !ClearRom || !LoadRom || !GetState || !SetState) { printf("missing exports\n"); return 2; }
   if (!Create || !Attach || !SetImage || !CreateImage || !RtcRam || !MouseMove) { printf("missing exports\n"); return 2; }
 
   /* --- hooks */
@@ -95,7 +150,14 @@ int main(int argc, char **argv) {
   z.tag = &m;
   m.z80 = &z;
   m.reset = prevReset;
-  sf2Offsets o = { 0x98, 0x10, 0x60, 0x68, 0xA8 };
+  for (int i = 0; i < 8; i++) { rams[i] = mem[i]; ramDs[i] = memD[i]; }
+  m.bankW = bW; m.bank = bR; m.bankD = bD; m.ram = rams; m.ramD = ramDs;
+  m.mapper = stockMapper;
+  is6128 = 1;
+  stockMapper(&m);
+#define OFF(f) (int)offsetof(fakeMachine, f)
+  sf2Offsets o = { 0x98, OFF(bankW), OFF(ram), OFF(bank), OFF(ramD), OFF(bankD), OFF(gate), OFF(romSel), OFF(pal),
+                   0x10, OFF(mapper), 0x60, 0x68, 0xA8 };
   void *c = Create();
   CHECK(c != NULL, "create");
   CHECK(Attach(c, &m, &o) == 1, "attach");
@@ -299,6 +361,123 @@ int main(int argc, char **argv) {
   MouseEnable(c, 0);
   MouseMove(c, 5, 5);
   CHECK(in(0xFD10) == 0x00, "mouse off");
+
+  /* --- RAM and ROM, on a fresh board in a 6128, then in a 464 */
+  for (int model = 1; model >= 0; model--) {
+    is6128 = model;
+    static fakeZ80 zz[2];
+    static fakeMachine mm[2];
+    fakeMachine *k = &mm[model];
+    fakeZ80 *q = &zz[model];
+    *k = m; *q = z;
+    k->z80 = q; q->tag = k; q->in = prevIn; q->outF = prevOut2;
+    k->mapper = stockMapper; k->reset = prevReset; k->gate = 0x8C; k->pal = 0xC0; k->romSel = 0;
+    for (int s = 0; s < 4; s++) { bW[s] = bR[s] = mem[s]; bD[s] = memD[s]; }
+    o.pal = model ? OFF(pal) : -1;
+    memset(basic, 0xBA, sizeof basic);
+    void *d = Create();
+    CHECK(Attach(d, k, &o) == 1, "attach %d", model);
+    SetRam(d, 1);
+#define O(p, v) q->outF(q, p, v)
+#define I(p) q->in(q, p)
+    po(0x4000, 0x11);
+    for (int b = 0; b < 8; b++)
+      for (int g = 0; g < 4; g++) { O(0x7F00, (u8)(0xC4 + b * 8 + g)); po(0x4000, (u8)(0x40 + b * 4 + g)); }
+    int good = 1;
+    for (int b = 0; b < 8; b++)
+      for (int g = 0; g < 4; g++) { O(0x7F00, (u8)(0xC4 + b * 8 + g)); if (pk(0x4000) != 0x40 + b * 4 + g) good = 0; }
+    CHECK(good, "RAM: 32 pages (model %d)", model);
+    O(0x7F00, 0xC0);
+    CHECK(pk(0x4000) == 0x11, "RAM: configuration 0");
+    O(0x7F00, 0xC2 + 8);
+    CHECK(pk(0x0000) == 0x44 && pk(0x4000) == 0x45 && pk(0xC000) == 0x47, "RAM: configuration 2");
+    mem[3][1] = 0x33; mem[1][1] = 0x22;
+    O(0x7F00, 0xC3);
+    CHECK(pk(0x4001) == (model ? 0x33 : 0x22) && pk(0xC000) == 0x43, "RAM: configuration 3 (model %d)", model);
+    O(0x7F00, 0xCD);
+    u32 st = GetState(d);
+    k->reset(k, 0);
+    k->pal = 0xC0;
+    k->mapper(k);
+    CHECK(pk(0x4000) == 0x11, "RAM: reset selects configuration 0");
+    SetState(d, st);
+    CHECK(pk(0x4000) == 0x45, "RAM: state restored");
+    O(0x7F00, 0xC0);
+    SetRam(d, 0);
+    O(0x7F00, 0xCC);
+    CHECK(pk(0x4000) == (model ? mem[4][0] : 0x11), "RAM off: only the CPC's own");
+    O(0x7F00, 0xC0);
+    SetRam(d, 1);
+
+    /* ROMs: blank ones are transparent */
+    O(0x7F00, 0x84); /* upper ROM on */
+    O(0xDF00, 5);
+    CHECK(pk(0xC000) == 0xBA && RomUsed(d) == 0, "ROM: a blank slot shows BASIC");
+    I(0xFD17);
+    po(0x4000, 0x01); po(0x4001, 0x55); po(0x7FFF, 0x66);
+    CHECK(pk(0x4001) == 0x55 && mem[1][0] == 0x11, "ROM: written at &4000, RAM untouched");
+    O(0xDF00, 20);
+    po(0x4000, 0x14);
+    O(0x7F00, 0xC4);
+    CHECK(pk(0x4000) == 0x14, "ROM: the window covers the RAM expansion");
+    O(0x7F00, 0xC0);
+    O(0xFD17, 0);
+    CHECK(pk(0x4000) == 0x11 && k->mapper != NULL, "ROM: window closed");
+    CHECK(RomUsed(d) == (1u << 5 | 1u << 20), "ROM: used slots %08X", RomUsed(d));
+    CHECK(pk(0xC000) == 0x14, "ROM 20 at &C000");
+    O(0xDF00, 5);
+    CHECK(pk(0xC001) == 0x55 && pk(0xFFFF) == 0x66, "ROM 5 at &C000");
+    po(0xC001, 0x99);
+    CHECK(pk(0xC001) == 0x55 && mem[3][1] == 0x99, "ROM: writes at &C000 go to RAM");
+    O(0x7F00, 0x8C);
+    CHECK(pk(0xC001) == 0x99, "ROM: upper ROM off shows RAM");
+    O(0x7F00, 0x84);
+    O(0xDF00, 37);
+    CHECK(pk(0xC001) == 0x55, "ROM: only 5 bits of the number count");
+    O(0xDF00, 5);
+    O(0xFD11, 0);
+    CHECK(pk(0xC001) == 0xBA, "ROM: &FD11 out hides the ROMs");
+    I(0xFD11);
+    CHECK(pk(0xC001) == 0x55, "ROM: &FD11 in shows them");
+    RomSlots(d, ~0u & ~(1u << 5), 0);
+    CHECK(pk(0xC001) == 0xBA, "ROM: switch hides ROM 5");
+    I(0xFD17);
+    CHECK(pk(0x4001) == 0x55, "ROM: a hidden ROM still shows in the window");
+    k->reset(k, 1);
+    k->mapper(k);
+    CHECK(pk(0x4000) == mem[1][0] && Rom(d)[5 * 0x4000 + 1] == 0x55, "ROM: reset closes the window, the battery keeps the ROM");
+    RomSlots(d, ~0u, 1u << 5);
+    CHECK(pk(0xC001) == 0xBA, "ROM: a reserved slot is left alone");
+    RomSlots(d, ~0u, 0);
+    /* another expansion on top of the board's mapper */
+    topPrev = k->mapper;
+    k->mapper = otherMapper;
+    memset(other, 0x77, sizeof other);
+    I(0xFD17);
+    O(0xDF00, 5);
+    CHECK(pk(0x4001) == 0x55, "ROM: the window wins over an expansion that hooked later");
+    O(0xFD17, 0);
+    CHECK(pk(0x4001) == 0x77 && k->mapper == otherMapper, "ROM: and gives it back");
+    k->mapper = topPrev;
+    k->mapper(k);
+    /* ROM files: plain, and 32K with an AMSDOS header */
+    static u8 file[128 + 0x8000];
+    snprintf(path2, sizeof path2, "%s/sf2test.rom", dir);
+    memset(file, 0, sizeof file);
+    for (int i = 0; i < 0x8000; i++) file[128 + i] = (u8)(i / 0x4000 + (i & 15));
+    f = fopen(path2, "wb");
+    if (f) { fwrite(file + 128, 1, 0x4000, f); fclose(f); }
+    CHECK(LoadRom(d, 9, path2, err, 256) == 1 && Rom(d)[9 * 0x4000 + 3] == 3, "ROM file");
+    file[1] = 'A'; file[67] = 'A';
+    f = fopen(path2, "wb");
+    if (f) { fwrite(file, 1, sizeof file, f); fclose(f); }
+    CHECK(LoadRom(d, 10, path2, err, 256) == 2 && Rom(d)[11 * 0x4000 + 3] == 4, "32K ROM file with a header");
+    CHECK(LoadRom(d, 31, path2, err, 256) == 0, "ROM file that does not fit");
+    ClearRom(d, 5);
+    O(0xDF00, 5);
+    CHECK(pk(0xC001) == 0xBA && !(RomUsed(d) >> 5 & 1), "ROM cleared");
+    remove(path2);
+  }
 
   SetImage(c, 0, NULL, err, 256);
   remove(path);

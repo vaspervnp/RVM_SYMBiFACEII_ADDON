@@ -5,14 +5,19 @@
 --     { class : 'rvm.machine.amstradcpc.devices.misc.symbiface2',
 --       master : '<image file>',   -- optional: IDE master (.img, .hdf)
 --       slave : '<image file>',    -- optional: IDE slave
---       mouse : true }             -- optional: the PS/2 mouse, default on
+--       mouse : true,              -- optional: the PS/2 mouse, default on
+--       ram : true,                -- optional: the 512K RAM, default on
+--       romSwitches : 126,         -- optional: ROMs 0-7 the CPC sees, one bit each, default 1-6
+--       romJ2 : true }             -- optional: the CPC sees ROMs 8-31, default on
 --   }
--- It emulates the board's IDE interface (&FD06-&FD0F), its real time clock (&FD14/&FD15) and its
--- PS/2 mouse (&FD10). It works next to the M4 Board, the 1MB RAM expansion and the AMX mouse.
+-- It emulates the board's IDE interface (&FD06-&FD0F), its real time clock (&FD14/&FD15), its
+-- PS/2 mouse (&FD10), its 512K RAM and its 512K rewritable ROM (&FD11/&FD17). It works next to the M4 Board, the 1MB RAM expansion and the AMX mouse.
 -- The emulation is native: symbiface2/sf2.dll (Windows) or symbiface2/sf2.so (Linux).
 
 local ffi = require 'ffi'
+local bit = require 'bit'
 local h = require 'h'
+local data = require 'h.data'
 local device = require 'rvm.device'
 
 local CLASS = 'rvm.machine.amstradcpc.devices.misc.symbiface2'
@@ -24,12 +29,22 @@ local here = debug.getinfo(1, 'S').source:gsub('^@', ''):match('^(.*[/\\])') or 
 local base = here .. 'symbiface2' .. SEP
 
 ffi.cdef [[
-  typedef struct { int z80, reset, inF, outF, tag; } rvmSf2Offsets;
+  typedef struct { int z80, bankW, ram, bank, ramD, bankD, gate, romSel, pal, reset, mapper, inF, outF, tag; } rvmSf2Offsets;
   void* sf2Create(void);
   int sf2Attach(void* ctx, void* machine, const rvmSf2Offsets* o);
   unsigned int sf2SetImage(void* ctx, int unit, const char* path, char* err, int errLen);
   int sf2ReadOnly(void* ctx, int unit);
   int sf2CreateImage(const char* path, int sizeMB, char* err, int errLen);
+  unsigned char* sf2Ram(void* ctx);
+  void sf2SetRam(void* ctx, int on);
+  unsigned int sf2GetState(void* ctx);
+  void sf2SetState(void* ctx, unsigned int v);
+  unsigned char* sf2Rom(void* ctx);
+  void sf2RomChanged(void* ctx);
+  unsigned int sf2RomUsed(void* ctx);
+  void sf2RomSlots(void* ctx, unsigned int visible, unsigned int reserved);
+  void sf2ClearRom(void* ctx, int slot);
+  int sf2LoadRom(void* ctx, int slot, const char* path, char* err, int errLen);
   unsigned char* sf2RtcRam(void* ctx);
   double sf2GetRtcOffset(void* ctx);
   void sf2SetRtcOffset(void* ctx, double s);
@@ -46,13 +61,26 @@ local function off(ct, field, fallback)
   local ok, v = pcall(ffi.offsetof, ct, field)
   return (ok and v) or fallback
 end
-local offsets = ffi.new('rvmSf2Offsets', {
-  z80 = off('amstradCPC464', 'z80', 0x98),
-  reset = off('rvmMachine', 'reset', 0x10),
-  inF = off('z80', 'in', 0x60),
-  outF = off('z80', 'outF', 0x68),
-  tag = off('z80', 'tag', 0xA8),
-})
+local function offsets(is6128)
+  return ffi.new('rvmSf2Offsets', {
+    z80 = off('amstradCPC464', 'z80', 0x98),
+    bankW = off('amstradCPC464', 'bankW', 0xD0),
+    ram = off('amstradCPC464', 'ram', 0xD8),
+    bank = off('amstradCPC464', 'bank', 0xE8),
+    ramD = off('amstradCPC464', 'ramD', 0x108),
+    bankD = off('amstradCPC464', 'bankD', 0x118),
+    gate = off('amstradCPC464', 'gateArray', 0x273),
+    romSel = off('amstradCPC464', 'romSelect', 0x278),
+    pal = is6128 and off('amstradCPC6128', 'pal', 0x448) or -1,
+    reset = off('rvmMachine', 'reset', 0x10),
+    mapper = off('rvmMachine', 'mapper', 0x48),
+    inF = off('z80', 'in', 0x60),
+    outF = off('z80', 'outF', 0x68),
+    tag = off('z80', 'tag', 0xA8),
+  })
+end
+
+local MEMSIZE = 512 * 1024 -- the board's RAM, and its ROM
 
 local MOUSE_SCALE = 0.5 -- CPC mouse counts per pixel of host movement, as RVM's AMX mouse
 local SIZES = { 128, 512, 1024, 2000 } -- MB, for new images (FAT16)
@@ -90,8 +118,41 @@ local function insert(self, unit)
   return true
 end
 
+-- The RAM and ROM settings. Another RAM expansion in the machine (the 1MB expansion and the X-Mem
+-- use the slot 'mem0') answers the same ports, so the board's RAM steps aside for it, and the ROM
+-- slot of an M4 Board is left to the M4.
+local function applyMemory(self)
+  if not self.ctx then return end
+  local reserved, other = 0, false
+  local m4 = package.loaded['rvm.machine.amstradcpc.devices.misc.m4']
+  for _, d in ipairs(self.machine and self.machine.devices or {}) do
+    if d._class and d._class.slot == 'mem0' then other = true end
+    if m4 and d._class == m4 then reserved = bit.bor(reserved, bit.lshift(1, bit.band(tonumber(d.romSlot) or 6, 31))) end
+  end
+  self.otherRam = other
+  lib.sf2SetRam(self.ctx, self.ram ~= false and not other and 1 or 0)
+  local visible = bit.band(self.romSwitches, 255) + (self.romJ2 ~= false and 0xFFFFFF00 or 0)
+  lib.sf2RomSlots(self.ctx, visible, reserved % 0x100000000)
+end
+
+-- A ROM's name: the first string of its command name table
+local function romName(self, slot)
+  if not self.ctx or bit.band(lib.sf2RomUsed(self.ctx), bit.lshift(1, slot)) == 0 then return nil end
+  local p = lib.sf2Rom(self.ctx) + slot * 16384
+  local at = p[4] + p[5] * 256 - 0xC000
+  local s = ''
+  while at >= 0 and at < 16384 and #s < 16 do
+    local c = p[at] % 128
+    if c < 32 then break end
+    s = s .. string.char(c)
+    if p[at] >= 128 then break end
+    at = at + 1
+  end
+  return #s > 0 and s or 'unnamed'
+end
+
 -- Options panel, opened from the toolbar icon like RVM's X-Mem panel: the two IDE images, new
--- images, and the PS/2 mouse
+-- images, the PS/2 mouse, the RAM and the ROMs
 local Panel
 do
   local okUI, err = pcall(function()
@@ -162,10 +223,61 @@ do
         dev.mouse = dev.mouse == false
         if dev.ctx then lib.sf2MouseEnable(dev.ctx, dev.mouse and 1 or 0) end
       end
+      self.ramTitle = text('512K RAM', 300, 370, 22)
+      self.ramSwitch = switch:new { left = 300, top = 400, w = 260, h = 34, onText = 'RAM On', offText = 'RAM Off',
+        state = dev.ram ~= false }
+      self.ramSwitch.click = function()
+        dev.ram = dev.ram == false
+        applyMemory(dev)
+        self:updateData()
+      end
+      self.ramNote = text('', 300, 489, 16, '#fb0')
+      self:add(self.ramTitle, self.ramSwitch, self.ramNote)
+
+      self.romSlot = 1
+      self.romTitle = text('ROMs (512K, 32 slots)', 10, 510, 22)
+      self.romNow = text('', 10, 540, 16, '#fb0')
+      self:add(self.romTitle, self.romNow)
+      local x = 10
+      local function button(w, title, click)
+        local b = theme:button('normal', { left = x, top = 568, w = w, h = 30, title = title })
+        b.click = function()
+          click()
+          self:updateData()
+        end
+        x = x + w + 10
+        self:add(b)
+      end
+      button(40, '<', function() self.romSlot = (self.romSlot + 31) % 32 end)
+      button(40, '>', function() self.romSlot = (self.romSlot + 1) % 32 end)
+      button(130, 'Load ROM...', function() self:loadRom() end)
+      button(90, 'Clear', function() if dev.ctx then lib.sf2ClearRom(dev.ctx, self.romSlot) end end)
+      button(130, 'Show / hide', function()
+        if self.romSlot < 8 then dev.romSwitches = bit.bxor(dev.romSwitches, bit.lshift(1, self.romSlot))
+        else dev.romJ2 = dev.romJ2 == false end
+        applyMemory(dev)
+      end)
+      self.romNote = text('Reset the CPC after a change. ROMs 8-31 show and hide together.', 10, 606, 16, '#888')
+      self:add(self.romNote)
+
       self.note = text('Capture the mouse with Alt+M in the emulator window.', 10, 445, 16, '#888')
       self.note2 = text('The real time clock runs from this PC\'s clock.', 10, 467, 16, '#888')
       self:add(self.mouseTitle, self.mouseSwitch, self.note, self.note2)
       return self
+    end
+
+    function Panel.instances:loadRom()
+      local dev = self.device
+      local win = self:getWindow()
+      if not (dev.ctx and win and win.openPanel) then return end
+      local slot = self.romSlot
+      win:openPanel({ { name = 'ROM files', ext = { 'rom', 'bin' } } }, function(path)
+        if type(path) ~= 'string' or path == '' then return end
+        if WIN then path = path:gsub('/', '\\') end
+        local err = ffi.new('char[512]')
+        if lib.sf2LoadRom(dev.ctx, slot, path, err, 512) == 0 then message(dev, NAME .. ': ' .. ffi.string(err)) end
+        self:updateData()
+      end, function() end)
     end
 
     function Panel.instances:open(unit)
@@ -215,6 +327,11 @@ do
       for _, unit in ipairs(UNITS) do self.paths[unit]:setText(short(dev[unit])) end
       self.sizeNow:setText(sizeName(self.newSize))
       self.mouseSwitch:setState(dev.mouse ~= false)
+      self.ramSwitch:setState(dev.ram ~= false)
+      self.ramNote:setText(dev.otherRam and dev.ram ~= false and 'RAM: the other expansion is used' or '')
+      local n = self.romSlot
+      local shown = n >= 8 and dev.romJ2 ~= false or n < 8 and bit.band(dev.romSwitches, bit.lshift(1, n)) ~= 0
+      self.romNow:setText('ROM ' .. n .. ': ' .. (romName(dev, n) or '(empty)') .. (shown and ', shown' or ', hidden'))
     end
   end)
   if not okUI then
@@ -228,6 +345,9 @@ function M.instances:init(a)
   M.base.instances.init(self, a)
   self.name = NAME
   if self.mouse == nil then self.mouse = true end
+  if self.ram == nil then self.ram = true end
+  if self.romJ2 == nil then self.romJ2 = true end
+  self.romSwitches = tonumber(self.romSwitches) or 126 -- not over BASIC (0) and AMSDOS (7)
   local c = self.controller
   if Panel and c and c.addMediaButton then
     local ok, err = pcall(function()
@@ -384,24 +504,70 @@ function M.instances:configure(machine)
     end
     lib.sf2SetRtcOffset(ctx, tonumber(self.rtcOffset) or 0)
     lib.sf2MouseEnable(ctx, self.mouse ~= false and 1 or 0)
+    self:loadRomData(self.roms)
+    self.roms = nil
     for _, unit in ipairs(UNITS) do insert(self, unit) end
   end
-  if lib.sf2Attach(self.ctx, machine.handle, offsets) == 0 then
+  if lib.sf2Attach(self.ctx, machine.handle, offsets(class:find('cpc6128') ~= nil)) == 0 then
     message(self, NAME .. ': could not attach to the machine')
     return
   end
   hookMouse(machine, self)
+  applyMemory(self)
+  -- a session or state file passes the RAM in (see save below)
+  if fresh and self.snapshot then
+    self:loadSnapshot(self.snapshot)
+    self.snapshot = nil
+  end
+end
+
+-- Copy saved (compressed) bytes back into the board's memory
+local function restore(z, p)
+  if not z then return end
+  local ok, err = pcall(function()
+    local raw = z:uz()
+    ffi.copy(p, raw.bytes, math.min(MEMSIZE, tonumber(raw.sz or raw.size) or 0))
+  end)
+  if not ok then print('[SF2] could not restore memory: ' .. tostring(err)) end
+end
+
+function M.instances:loadRomData(z)
+  restore(z, lib.sf2Rom(self.ctx))
+  lib.sf2RomChanged(self.ctx)
+end
+
+function M.instances:saveSnapshot()
+  local b = M.base.instances.saveSnapshot
+  local s = b and b(self) or {}
+  if self.ctx then
+    s.state = lib.sf2GetState(self.ctx)
+    s.ram = data:new(lib.sf2Ram(self.ctx), MEMSIZE):z()
+  end
+  return s
+end
+
+function M.instances:loadSnapshot(s)
+  local b = M.base.instances.loadSnapshot
+  if b then pcall(b, self, s) end
+  if not (self.ctx and type(s) == 'table') then return end
+  restore(s.ram, lib.sf2Ram(self.ctx))
+  if s.state then lib.sf2SetState(self.ctx, tonumber(s.state) or 0) end
 end
 
 function M.instances:save(withSnapshot)
   local t = M.base.instances.save(self, withSnapshot)
   t.master, t.slave = self.master, self.slave
   t.mouse = self.mouse ~= false
+  t.ram = self.ram ~= false
+  t.romSwitches, t.romJ2 = self.romSwitches, self.romJ2 ~= false
+  if withSnapshot and self.ctx then t.snapshot = self:saveSnapshot() end
   if self.ctx then
+    -- the ROMs have a battery: they are kept with the machine, whatever the session
+    if lib.sf2RomUsed(self.ctx) ~= 0 then t.roms = data:new(lib.sf2Rom(self.ctx), MEMSIZE):z() end
     t.rtc = hex(lib.sf2RtcRam(self.ctx), 128)
     t.rtcOffset = math.floor(lib.sf2GetRtcOffset(self.ctx))
   else
-    t.rtc, t.rtcOffset = self.rtc, self.rtcOffset
+    t.rtc, t.rtcOffset, t.roms = self.rtc, self.rtcOffset, self.roms
   end
   return t
 end
