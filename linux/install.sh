@@ -235,6 +235,13 @@ if [ "$action" = install ]; then
   check_closed
   [ -f "$here/lua/$ADDON_REL/symbiface2.lua" ] && [ -f "$here/lua/$ADDON_REL/symbiface2/sf2.so" ] ||
     die "the addon files are missing next to install.sh (lua/...)"
+  # The library must be for this CPU, or RVM cannot load it (byte 18 of an ELF file: 3e = x86-64, b7 = ARM64)
+  case "$(uname -m):$(od -An -tx1 -j18 -N1 "$here/lua/$ADDON_REL/symbiface2/sf2.so" | tr -d ' ')" in
+    x86_64:3e|aarch64:b7|arm64:b7) ;;
+    x86_64:*) die "this package is for the Raspberry Pi. On this PC use the one without arm64 in its name." ;;
+    aarch64:*|arm64:*) die "this package is for x86-64 PCs. On a Raspberry Pi use the one with arm64 in its name." ;;
+    *) die "this computer's CPU ($(uname -m)) is not supported: RVM and this addon need a 64-bit system." ;;
+  esac
 
   say "Installing into $lua_dir"
   priv "$lua_dir" mkdir -p "$lua_dir"
