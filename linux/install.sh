@@ -17,7 +17,7 @@
 # the addon (a machine that still has the 1MB expansion or an M4 Board gets that wrapper class back).
 set -euo pipefail
 
-VERSION=1.1.0
+VERSION=1.1.1
 REL=rvm/machine/amstradcpc
 ADDON_REL=$REL/devices/misc
 
@@ -150,14 +150,15 @@ remove_sf2_from() {
         if (!comma && s > 1 && line[s - 1] == pad "},") line[s - 1] = pad "}"
         changed = 1
       }
-      # back to the wrapper class of the 1MB expansion if the machine still has one, else to the
-      # M4 wrapper class if it still has an M4 Board, else stock
-      m4 = 0; r1 = 0
+      # back to the wrapper class of the SmartWatch if the machine still has one, else of the 1MB
+      # expansion, else to the M4 wrapper class if it still has an M4 Board, else stock
+      m4 = 0; r1 = 0; sw = 0
       for (k = 1; k <= n; k++) {
         if (index(line[k], q "rvm.machine.amstradcpc.devices.misc.m4" q)) m4 = 1
         if (index(line[k], q "rvm.machine.amstradcpc.devices.mem.ram1mb" q)) r1 = 1
+        if (index(line[k], q "rvm.machine.amstradcpc.devices.misc.smartwatch" q)) sw = 1
       }
-      to = r1 ? "rvm.machine.amstradcpc.ram1mb." : (m4 ? "rvm.machine.amstradcpc.m4." : "rvm.machine.amstradcpc.")
+      to = sw ? "rvm.machine.amstradcpc.smartwatch." : (r1 ? "rvm.machine.amstradcpc.ram1mb." : (m4 ? "rvm.machine.amstradcpc.m4." : "rvm.machine.amstradcpc."))
       for (k = 1; k <= n; k++)
         if (gsub(q "rvm\\.machine\\.amstradcpc\\.symbiface2\\.", q to, line[k])) changed = 1
       if (!changed) exit 4

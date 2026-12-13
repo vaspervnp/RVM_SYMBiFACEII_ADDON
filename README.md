@@ -2,7 +2,7 @@
 
 This addon emulates the SYMBiFACE II, the expansion board by Dr. Zed and Prodatron, in Retro Virtual Machine (RVM) 2.x. It works on the **CPC 464, 664 and 6128**, on **Windows, Linux and the Raspberry Pi** (64-bit). Plus models and the GX4000 are not supported.
 
-It works together with the [M4 Board addon](https://github.com/vaspervnp/RVM_M4_ADDON), the [1MB RAM expansion addon](https://github.com/vaspervnp/RVM_1MB_ADDON) and RVM's AMX mouse on the same machine.
+It works together with the [M4 Board addon](https://github.com/vaspervnp/RVM_M4_ADDON), the [1MB RAM expansion addon](https://github.com/vaspervnp/RVM_1MB_ADDON), the [SmartWatch real time clock addon](https://github.com/vaspervnp/RVM_REALTIMECLOCK_ADDON) and RVM's AMX mouse on the same machine.
 
 ## What it emulates
 
@@ -97,15 +97,15 @@ The native library chains RVM's own C hooks, the same way RVM's built-in devices
 
 **Mouse.** The Lua device wraps the machine's mouse methods, so it gets mouse events next to the AMX mouse.
 
-**Wrapper classes.** RVM loads an addon at startup only if a machine in its list needs it. So a machine with the board is saved as `rvm.machine.amstradcpc.symbiface2.cpc6128` (or `cpc464`, `cpc664`, and the language versions). That module loads the addon, and the 1MB RAM expansion and M4 Board addons if they are installed, then returns RVM's stock class.
+**Wrapper classes.** RVM loads an addon at startup only if a machine in its list needs it. So a machine with the board is saved as `rvm.machine.amstradcpc.symbiface2.cpc6128` (or `cpc464`, `cpc664`, and the language versions). That module loads the addon, and the SmartWatch, 1MB RAM expansion and M4 Board addons if they are installed, then returns RVM's stock class.
 
-A machine file has only one class. This one also takes the place of the M4's and the 1MB expansion's wrapper classes when a machine has those devices too, and loads all of them.
+A machine file has only one class. This one also takes the place of the M4's and the 1MB expansion's wrapper classes when a machine has those devices too, and loads all of them. A machine that also has the SmartWatch keeps the SmartWatch's wrapper class, which loads this addon as well (since 1.1.1; 1.1.0 replaced it, and RVM then didn't load the clock at startup).
 
 **Saving.** The machine file keeps the image paths, the switches, the ROMs, the clock's RAM and the clock's difference to this PC's time. The board's RAM is saved with the machine's session and in state files. The images themselves are written as the CPC writes, sector by sector.
 
 ## Install on Windows
 
-**With the setup.** Close RVM and run `SF2-RVM-Setup-1.1.0.exe`. It finds RVM the same way the M4 setup does. It checks a running RVM, shortcuts, the folders in RVM's settings, common folders, and then local drives.
+**With the setup.** Close RVM and run `SF2-RVM-Setup-1.1.1.exe`. It finds RVM the same way the M4 setup does. It checks a running RVM, shortcuts, the folders in RVM's settings, common folders, and then local drives.
 
 The task "Add an Amstrad CPC 6128 with a SYMBiFACE II" is checked by default:
 - It creates `SYMBiFACE II\Amstrad CPC 6128 SYMBiFACE II.rvm` next to RVM and adds it to RVM's machine list.
@@ -115,7 +115,7 @@ The task "Add an Amstrad CPC 6128 with a SYMBiFACE II" is checked by default:
 **Uninstalling.** Use Windows' "Installed apps" (the entry is "SYMBiFACE II for Retro Virtual Machine"). Uninstall:
 - Removes the machine that setup created. Its folder stays if it holds anything else, such as disk images.
 - Takes the board out of every other machine, keeping a copy as `<name>.rvm.sf2bak`.
-- Gives each changed machine the 1MB expansion's wrapper class if it still has the expansion, else the M4's if it still has an M4 Board, else its stock class.
+- Gives each changed machine the SmartWatch's wrapper class if it still has the clock, else the 1MB expansion's if it still has the expansion, else the M4's if it still has an M4 Board, else its stock class.
 
 Disk images are never deleted.
 
@@ -127,15 +127,15 @@ Disk images are never deleted.
 
 ## Install on Linux and Raspberry Pi
 
-Close RVM, unpack `symbiface2-rvm-linux-1.1.0.tar.gz`, and run the installer from its folder:
+Close RVM, unpack `symbiface2-rvm-linux-1.1.1.tar.gz`, and run the installer from its folder:
 
 ```
-tar xzf symbiface2-rvm-linux-1.1.0.tar.gz
-cd symbiface2-rvm-linux-1.1.0
+tar xzf symbiface2-rvm-linux-1.1.1.tar.gz
+cd symbiface2-rvm-linux-1.1.1
 ./install.sh
 ```
 
-**Raspberry Pi:** use `symbiface2-rvm-linux-arm64-1.1.0.tar.gz` instead, with the Linux arm64 version of RVM and a 64-bit Raspberry Pi OS. RVM for the Pi comes as a zip: unpack it in your home folder and make it executable (`chmod +x RetroVirtualMachine`) so that the installer finds it. The Pi package was tested with RVM 2.1.20 arm64 in an ARM emulator (QEMU), not yet on a real Pi.
+**Raspberry Pi:** use `symbiface2-rvm-linux-arm64-1.1.1.tar.gz` instead, with the Linux arm64 version of RVM and a 64-bit Raspberry Pi OS. RVM for the Pi comes as a zip: unpack it in your home folder and make it executable (`chmod +x RetroVirtualMachine`) so that the installer finds it. The Pi package was tested with RVM 2.1.20 arm64 in an ARM emulator (QEMU), not yet on a real Pi.
 
 The installer:
 - **Finds RVM** the same way the M4 installer does.

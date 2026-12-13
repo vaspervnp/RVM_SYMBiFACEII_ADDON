@@ -427,10 +427,12 @@ end
 -- ...). The wrapper module (lua/rvm/machine/amstradcpc/symbiface2/*.lua) loads this file (and the M4
 -- Board and 1MB RAM addons, if they are installed) and returns RVM's stock class, so RVM loads the
 -- addon at startup and the board is in the add-device menu. A machine file has one class, so this
--- one also takes the place of the M4's and the 1MB expansion's wrapper classes.
+-- one also takes the place of the M4's and the 1MB expansion's wrapper classes. The SmartWatch's
+-- wrapper class is kept: it loads this addon as well.
 local STOCK = '^rvm%.machine%.amstradcpc%.(cpc[%w%.]+)$'
 local OTHERWRAP = '^rvm%.machine%.amstradcpc%.[%w_]+%.(cpc[%w%.]+)$' -- m4.cpc6128, ram1mb.cpc6128, ...
 local WRAP = 'rvm.machine.amstradcpc.symbiface2.'
+local KEEP = '^rvm%.machine%.amstradcpc%.smartwatch%.'
 
 local function hasMe(machine)
   for _, d in ipairs(machine.devices or {}) do
@@ -447,7 +449,8 @@ local function wrapSave(machine)
   rawset(machine, 'saveMachine', function(m, ...)
     local t = orig(m, ...)
     if type(t) == 'table' and type(t.class) == 'string' then
-      local stock = t.class:match(STOCK) or t.class:match(OTHERWRAP)
+      -- the SmartWatch's wrapper class already loads this addon too: leave it
+      local stock = not t.class:match(KEEP) and (t.class:match(STOCK) or t.class:match(OTHERWRAP))
       if stock and hasMe(m) then t.class = WRAP .. stock end
     end
     return t

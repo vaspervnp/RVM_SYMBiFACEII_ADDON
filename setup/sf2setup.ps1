@@ -70,10 +70,11 @@ function Remove-Sf2FromMachine([string]$path) {
     if (-not $hadComma -and $start -gt 0 -and $lines[$start - 1] -eq "$pad},") { $lines[$start - 1] = "$pad}" }
     $changed = $true
   }
-  # the wrapper class: the 1MB expansion's if the machine still has one, else the M4's if it still has
-  # an M4 Board, else stock
+  # the wrapper class: the SmartWatch's if the machine still has one, else the 1MB expansion's, else
+  # the M4's if it still has an M4 Board, else stock
   $all = $lines -join "`n"
-  $to = if ($all -match "'rvm\.machine\.amstradcpc\.devices\.mem\.ram1mb'") { "'rvm.machine.amstradcpc.ram1mb." }
+  $to = if ($all -match "'rvm\.machine\.amstradcpc\.devices\.misc\.smartwatch'") { "'rvm.machine.amstradcpc.smartwatch." }
+        elseif ($all -match "'rvm\.machine\.amstradcpc\.devices\.mem\.ram1mb'") { "'rvm.machine.amstradcpc.ram1mb." }
         elseif ($all -match "'rvm\.machine\.amstradcpc\.devices\.misc\.m4'") { "'rvm.machine.amstradcpc.m4." }
         else { "'rvm.machine.amstradcpc." }
   for ($k = 0; $k -lt $lines.Count; $k++) {
